@@ -13,7 +13,15 @@ import io
 import json
 import logging
 import mimetypes
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import threading
 import time
+import urllib.error
+import urllib.request
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -29,6 +37,7 @@ from idotmatrix.util import color_utils
 from init_library import (
     LIBRARY_DIR,
     ensure_library,
+    mark_default_deleted,
 )
 
 logging.basicConfig(
@@ -38,6 +47,274 @@ logging.basicConfig(
 )
 logging.getLogger("bleak").setLevel(logging.WARNING)
 logger = logging.getLogger("idotmatrix_companion")
+
+
+DEFAULT_NANO_BANANA_MODEL = os.environ.get("NANO_BANANA_MODEL", "gemini-nano-banana-3")
+DEFAULT_VERTEX_LOCATION = os.environ.get("VERTEX_LOCATION", "global")
+PIXEL_ART_32_PROMPT_SUFFIX = (
+    " Render strictly as a crisp 32x32 pixel art grid image (only 32 by 32 logical pixels), "
+    "hard square pixel edges, no anti-aliasing, no blur, no smooth gradients, limited bold palette, "
+    "centered subject scaled up cleanly with sharp nearest-neighbor pixels."
+)
+FLAT_ICON_TRANSPARENT_SUFFIX = (
+    " Flat minimalist icon style, vibrant high-contrast colors, crisp silhouette edges, "
+    "centered subject with slight padding, no text, isolated subject with no drop shadows or background elements."
+)
+FLAT_ICON_BLACK_BG_SUFFIX = (
+    " Flat minimalist icon style, vibrant high-contrast colors, crisp silhouette edges, "
+    "centered subject with slight padding, no text, on a solid pure black (#000000) background."
+)
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Create a verified TLS context, falling back to system CA bundles on macOS Python builds."""
+    paths = ssl.get_default_verify_paths()
+    if paths.cafile or paths.capath or os.environ.get("SSL_CERT_FILE"):
+        return ssl.create_default_context()
+    for candidate in ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"):
+        if os.path.exists(candidate):
+            return ssl.create_default_context(cafile=candidate)
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _slugify_name(raw: str, fallback: str = "generated") -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)[:40].strip("-")
+    return slug or fallback
+
+
+def _unique_library_filename(base_slug: str) -> str:
+    candidate = f"{base_slug}.png"
+    if not (LIBRARY_DIR / candidate).exists():
+        return candidate
+    for idx in range(2, 1000):
+        candidate = f"{base_slug}-{idx}.png"
+        if not (LIBRARY_DIR / candidate).exists():
+            return candidate
+    return f"{base_slug}-{int(time.time())}.png"
+
+
+class NanoBananaGenerator:
+    """Generates square black-background PNG icons via Vertex AI Nano Banana using local gcloud credentials."""
+
+    def __init__(
+        self,
+        model: str = DEFAULT_NANO_BANANA_MODEL,
+        location: str = DEFAULT_VERTEX_LOCATION,
+        project: str | None = None,
+    ) -> None:
+        self.model = model
+        self.location = location
+        self._explicit_project = project or os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GCLOUD_PROJECT")
+        self._cached_project: str | None = None
+        self._cached_token: str | None = None
+        self._token_expires_at: float = 0.0
+        self._auth_lock = threading.Lock()
+        self._ssl_ctx = _build_ssl_context()
+
+    def _gcloud_bin(self) -> str:
+        gcloud = shutil.which("gcloud")
+        if not gcloud:
+            raise RuntimeError(
+                "gcloud CLI not found on PATH. Install Google Cloud CLI and run 'gcloud auth login'."
+            )
+        return gcloud
+
+    def _get_project(self) -> str:
+        if self._explicit_project:
+            return self._explicit_project.strip()
+        with self._auth_lock:
+            if self._cached_project:
+                return self._cached_project
+            gcloud = self._gcloud_bin()
+            proc = subprocess.run(
+                [gcloud, "config", "get-value", "project"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            project = proc.stdout.strip()
+            if proc.returncode != 0 or not project or project == "(unset)":
+                raise RuntimeError(
+                    "No Google Cloud project configured. Run 'gcloud config set project PROJECT_ID' "
+                    "or set GOOGLE_CLOUD_PROJECT."
+                )
+            self._cached_project = project
+            return project
+
+    def _get_access_token(self, force_refresh: bool = False) -> str:
+        with self._auth_lock:
+            now = time.monotonic()
+            if not force_refresh and self._cached_token and now < self._token_expires_at:
+                return self._cached_token
+
+            gcloud = self._gcloud_bin()
+            errors: list[str] = []
+            for args in (
+                [gcloud, "auth", "print-access-token"],
+                [gcloud, "auth", "application-default", "print-access-token"],
+            ):
+                proc = subprocess.run(args, capture_output=True, text=True, timeout=20)
+                token = proc.stdout.strip()
+                if proc.returncode == 0 and token:
+                    self._cached_token = token
+                    self._token_expires_at = now + 45 * 60
+                    return token
+                err = proc.stderr.strip() or f"exit code {proc.returncode}"
+                errors.append(f"{' '.join(args[1:])}: {err}")
+
+            raise RuntimeError(
+                "Could not obtain local gcloud credentials. Run 'gcloud auth login' or "
+                "'gcloud auth application-default login'. Details: " + "; ".join(errors)
+            )
+
+    def _build_endpoint(self, project: str) -> str:
+        host = (
+            "aiplatform.googleapis.com"
+            if self.location == "global"
+            else f"{self.location}-aiplatform.googleapis.com"
+        )
+        return (
+            f"https://{host}/v1/projects/{project}/locations/{self.location}"
+            f"/publishers/google/models/{self.model}:generateContent"
+        )
+
+    def _build_payload(
+        self,
+        prompt: str,
+        pixel_art_32: bool,
+        flat_black_bg: bool,
+    ) -> dict[str, Any]:
+        final_prompt = prompt.strip()
+        is_nb3 = self.model.startswith("gemini-nano-banana-3")
+
+        if pixel_art_32:
+            final_prompt = f"{final_prompt}{PIXEL_ART_32_PROMPT_SUFFIX}"
+        if flat_black_bg:
+            final_prompt = (
+                f"{final_prompt}"
+                f"{FLAT_ICON_TRANSPARENT_SUFFIX if is_nb3 else FLAT_ICON_BLACK_BG_SUFFIX}"
+            )
+
+        image_config: dict[str, Any] = {
+            "imageOutputOptions": {"mimeType": "image/png"},
+        }
+        if is_nb3 and pixel_art_32:
+            # Custom dimensions are mutually exclusive with aspectRatio; 512x512 is an exact 16x multiple of 32x32.
+            image_config["imageSize"] = "512x512"
+        else:
+            image_config["aspectRatio"] = "1:1"
+            image_config["imageSize"] = "1K"
+
+        gen_config: dict[str, Any] = {
+            "responseModalities": ["IMAGE"],
+            "imageConfig": image_config,
+        }
+        if is_nb3:
+            gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL", "includeThoughts": False}
+            if flat_black_bg:
+                image_config["background"] = "TRANSPARENT"
+
+        return {
+            "contents": [{"role": "user", "parts": [{"text": final_prompt}]}],
+            "generationConfig": gen_config,
+        }
+
+    def generate_to_library(
+        self,
+        prompt: str,
+        name: str = "",
+        pixel_art_32: bool = True,
+        flat_black_bg: bool = True,
+        size: int = 512,
+    ) -> str:
+        prompt = prompt.strip()
+        if not prompt:
+            raise ValueError("Please enter an image prompt.")
+        if len(prompt) > 1000:
+            raise ValueError("Prompt must be 1000 characters or fewer.")
+
+        project = self._get_project()
+        url = self._build_endpoint(project)
+        body = json.dumps(self._build_payload(prompt, pixel_art_32, flat_black_bg)).encode("utf-8")
+
+        response_json: dict[str, Any] | None = None
+        for attempt in range(2):
+            token = self._get_access_token(force_refresh=(attempt == 1))
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json; charset=utf-8",
+                    "x-goog-user-project": project,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=90, context=self._ssl_ctx) as resp:
+                    response_json = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                raw_err = exc.read().decode("utf-8", errors="replace")
+                if exc.code == 401 and attempt == 0:
+                    continue
+                message = raw_err[:400]
+                try:
+                    err_obj = json.loads(raw_err)
+                    message = err_obj.get("error", {}).get("message", message)
+                except Exception:
+                    pass
+                raise RuntimeError(f"Vertex AI ({self.model}) error {exc.code}: {message}") from exc
+            except urllib.error.URLError as exc:
+                raise RuntimeError(f"Network error calling Vertex AI: {exc.reason}") from exc
+
+        if response_json is None:
+            raise RuntimeError("Vertex AI request returned no response.")
+
+        image_bytes: bytes | None = None
+        for cand in response_json.get("candidates", []):
+            for part in cand.get("content", {}).get("parts", []):
+                inline = part.get("inlineData")
+                if inline and inline.get("data"):
+                    image_bytes = base64.b64decode(inline["data"])
+                    break
+            if image_bytes:
+                break
+
+        if not image_bytes:
+            raise RuntimeError("Nano Banana did not return an image. Try refining your prompt.")
+
+        LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+        raw_name = name.strip() if name and name.strip() else " ".join(prompt.split()[:4])
+        filename = _unique_library_filename(_slugify_name(raw_name))
+        target_path = (LIBRARY_DIR / filename).resolve()
+        if target_path.parent != LIBRARY_DIR.resolve():
+            raise ValueError("Invalid generated filename.")
+
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            rgba = img.convert("RGBA")
+            w, h = rgba.size
+            side = max(w, h)
+            square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+            square.paste(rgba, ((side - w) // 2, (side - h) // 2), rgba)
+            bg = Image.new("RGBA", (side, side), (0, 0, 0, 255))
+            composited = Image.alpha_composite(bg, square).convert("RGB")
+            if pixel_art_32:
+                # Snap to an exact 32x32 pixel grid and scale back up sharply with nearest-neighbor.
+                grid_32 = composited.resize((32, 32), Image.Resampling.BOX)
+                final_img = grid_32.resize((size, size), Image.Resampling.NEAREST)
+            else:
+                final_img = composited.resize((size, size), Image.Resampling.LANCZOS)
+            final_img.save(target_path, "PNG")
+
+        logger.info("Generated library image %s using %s", filename, self.model)
+        return filename
 
 
 class CompanionController:
@@ -141,6 +418,28 @@ class CompanionController:
             self.status_message = f"Showing {file_path.name}"
         finally:
             self.busy = False
+
+    async def delete_picture(self, filename: str) -> str:
+        safe_name = Path(filename).name
+        if not safe_name:
+            raise ValueError("Missing picture filename")
+        file_path = (LIBRARY_DIR / safe_name).resolve()
+        if file_path.parent != LIBRARY_DIR.resolve() or not file_path.exists():
+            raise FileNotFoundError(f"Picture '{safe_name}' not found in library")
+
+        if self.cycle_running and file_path.name in self.cycle_pictures:
+            await self.stop_cycle()
+
+        file_path.unlink()
+        mark_default_deleted(file_path.name)
+
+        if self.active_picture == file_path.name:
+            self.active_picture = None
+            if self.active_mode == "picture":
+                self.active_mode = "idle"
+        self.status_message = f"Removed {file_path.name} from library"
+        logger.info("Removed picture %s from library", file_path.name)
+        return file_path.name
 
     async def start_cycle(self, pictures: list[str], delay_seconds: float = 5.0) -> None:
         if delay_seconds < 0.5:
@@ -543,6 +842,29 @@ INDEX_HTML = """<!DOCTYPE html>
       font-size: 0.95rem;
       text-align: center;
     }
+    .pic-remove-btn {
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--muted);
+      background: transparent;
+      border: 1px solid transparent;
+      line-height: 1;
+    }
+    .pic-remove-btn svg {
+      width: 14px;
+      height: 14px;
+      display: block;
+    }
+    .pic-remove-btn:hover:not(:disabled) {
+      background: rgba(234, 67, 53, 0.16);
+      border-color: rgba(234, 67, 53, 0.45);
+      color: #ff7b72;
+    }
     .cycle-panel {
       margin-top: 16px;
       padding: 14px 16px;
@@ -699,6 +1021,51 @@ INDEX_HTML = """<!DOCTYPE html>
       font-size: 0.85rem;
       color: var(--muted);
     }
+    .generate-panel {
+      margin-top: 16px;
+      padding: 14px 16px;
+      border-radius: 10px;
+      background: #090d11;
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .generate-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .generate-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .generate-row input[type="text"].prompt-input {
+      flex: 1 1 280px;
+      width: auto;
+    }
+    .generate-row input[type="text"].name-input {
+      flex: 0 1 160px;
+      width: auto;
+    }
+    .generate-status {
+      font-size: 0.82rem;
+      color: var(--muted);
+      min-height: 1.1em;
+    }
+    .generate-status.error {
+      color: #ff7b72;
+    }
+    .generate-status.success {
+      color: #56d364;
+    }
   </style>
 </head>
 <body>
@@ -744,6 +1111,42 @@ INDEX_HTML = """<!DOCTYPE html>
           <button id="stopCycleBtn" class="danger" onclick="stopCycle()" disabled>
             Stop Cycling
           </button>
+        </div>
+      </div>
+
+      <div class="generate-panel">
+        <div class="generate-header">
+          <span>Generate Image with Nano Banana</span>
+        </div>
+        <div class="generate-row">
+          <input
+            type="text"
+            id="genPrompt"
+            class="prompt-input"
+            placeholder="Describe an icon (e.g. bright coffee mug, pixel rocket, glowing star)..."
+            onkeydown="if (event.key === 'Enter') generateImage()"
+          />
+          <input
+            type="text"
+            id="genName"
+            class="name-input"
+            placeholder="Optional name"
+            onkeydown="if (event.key === 'Enter') generateImage()"
+          />
+          <button id="generateBtn" class="primary" onclick="generateImage()">Generate Image</button>
+        </div>
+        <div class="generate-row" style="justify-content:space-between;">
+          <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:center;">
+            <label class="inline-field" for="genPixelArt32" style="cursor:pointer;">
+              <input type="checkbox" id="genPixelArt32" checked style="accent-color:var(--accent);" />
+              32&times;32 pixel image (scaled up)
+            </label>
+            <label class="inline-field" for="genFlatBlackBg" style="cursor:pointer;">
+              <input type="checkbox" id="genFlatBlackBg" checked style="accent-color:var(--accent);" />
+              Flat icon &amp; black background
+            </label>
+          </div>
+          <span id="genStatus" class="generate-status"></span>
         </div>
       </div>
 
@@ -936,6 +1339,69 @@ INDEX_HTML = """<!DOCTYPE html>
       }
     }
 
+    async function generateImage() {
+      const promptInput = document.getElementById("genPrompt");
+      const nameInput = document.getElementById("genName");
+      const pixelArtInput = document.getElementById("genPixelArt32");
+      const flatBlackInput = document.getElementById("genFlatBlackBg");
+      const btn = document.getElementById("generateBtn");
+      const statusEl = document.getElementById("genStatus");
+
+      const prompt = (promptInput.value || "").trim();
+      if (!prompt) {
+        statusEl.textContent = "Enter a prompt first.";
+        statusEl.className = "generate-status error";
+        promptInput.focus();
+        return;
+      }
+
+      btn.disabled = true;
+      btn.textContent = "Generating...";
+      statusEl.textContent = "Calling Nano Banana via local gcloud credentials...";
+      statusEl.className = "generate-status";
+
+      try {
+        const res = await fetch("/api/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt,
+            name: (nameInput.value || "").trim(),
+            pixel_art_32: Boolean(pixelArtInput.checked),
+            flat_black_bg: Boolean(flatBlackInput.checked),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          statusEl.textContent = data.error || "Generation failed";
+          statusEl.className = "generate-status error";
+        } else {
+          const fname = data.generated && data.generated.filename ? data.generated.filename : "image";
+          statusEl.textContent = `Added ${fname} to library.`;
+          statusEl.className = "generate-status success";
+          promptInput.value = "";
+          nameInput.value = "";
+        }
+        await refreshStatus();
+      } catch (err) {
+        statusEl.textContent = `Request failed: ${err.message || err}`;
+        statusEl.className = "generate-status error";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Generate Image";
+      }
+    }
+
+    async function deletePicture(filename) {
+      const item = cachedLibrary.find(entry => entry.filename === filename);
+      const label = item ? item.title : filename;
+      if (!confirm(`Remove "${label}" from the library?`)) {
+        return;
+      }
+      selectedPictures = selectedPictures.filter(fn => fn !== filename);
+      await apiPost("/api/delete-picture", { id: filename });
+    }
+
     async function uploadImage() {
       const input = document.getElementById("uploadInput");
       if (!input.files || !input.files[0]) {
@@ -969,17 +1435,31 @@ INDEX_HTML = """<!DOCTYPE html>
         return `
         <div class="pic-card ${isSelected ? 'selected' : ''} ${isActive ? 'active' : ''}">
           <div class="pic-card-top" onclick="toggleSelectPicture('${item.filename}')">
-            <label class="pic-select-label" onclick="event.stopPropagation()">
+            <label class="pic-select-label" onclick="event.stopPropagation()" title="Select for cycling">
               <input
                 type="checkbox"
                 ${isSelected ? 'checked' : ''}
+                aria-label="Select ${item.title} for cycling"
                 onchange="toggleSelectPicture('${item.filename}')"
               />
-              <span>Select</span>
             </label>
             <div style="display:flex; gap:4px; align-items:center;">
               ${isSelected ? `<span class="pic-order-badge">#${selIdx + 1}</span>` : ''}
               ${isActive ? `<span class="pic-active-badge">Active</span>` : ''}
+              <button
+                class="pic-remove-btn"
+                title="Remove from library"
+                aria-label="Remove ${item.title} from library"
+                onclick="event.stopPropagation(); deletePicture('${item.filename}')"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="3 6 5 6 21 6"></polyline>
+                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                  <path d="M10 11v6"></path>
+                  <path d="M14 11v6"></path>
+                  <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+                </svg>
+              </button>
             </div>
           </div>
           <div class="pic-preview" onclick="toggleSelectPicture('${item.filename}')" title="Click to select/deselect for cycling">
@@ -1061,8 +1541,9 @@ INDEX_HTML = """<!DOCTYPE html>
 class WebServer:
     """Minimal asyncio HTTP server so BLE and Web UI share a single event loop with zero extra dependencies."""
 
-    def __init__(self, controller: CompanionController) -> None:
+    def __init__(self, controller: CompanionController, generator: NanoBananaGenerator | None = None) -> None:
         self.controller = controller
+        self.generator = generator or NanoBananaGenerator()
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -1104,7 +1585,9 @@ class WebServer:
             return "200 OK", "text/html; charset=utf-8", INDEX_HTML.encode("utf-8")
 
         if method == "GET" and path == "/api/status":
-            return self._json_response("200 OK", self.controller.get_state())
+            state = self.controller.get_state()
+            state["generator_model"] = self.generator.model
+            return self._json_response("200 OK", state)
 
         if method == "GET" and path.startswith("/library/"):
             filename = Path(path.removeprefix("/library/")).name
@@ -1138,6 +1621,13 @@ class WebServer:
                     await self.controller.show_picture(pic_id)
                     return self._json_response("200 OK", self.controller.get_state())
 
+                if path == "/api/delete-picture":
+                    pic_id = str(data.get("id", "")).strip()
+                    removed = await self.controller.delete_picture(pic_id)
+                    state = self.controller.get_state()
+                    state["removed"] = {"filename": removed}
+                    return self._json_response("200 OK", state)
+
                 if path == "/api/cycle/start":
                     pictures = data.get("pictures", [])
                     if not isinstance(pictures, list):
@@ -1159,6 +1649,29 @@ class WebServer:
                 if path == "/api/countdown/stop":
                     await self.controller.stop_countdown()
                     return self._json_response("200 OK", self.controller.get_state())
+
+                if path == "/api/generate":
+                    prompt = str(data.get("prompt", "")).strip()
+                    name = str(data.get("name", "")).strip()
+                    pixel_art_32 = bool(data.get("pixel_art_32", True))
+                    flat_black_bg = bool(data.get("flat_black_bg", True))
+                    self.controller.status_message = f"Generating image with {self.generator.model}..."
+                    try:
+                        filename = await asyncio.to_thread(
+                            self.generator.generate_to_library,
+                            prompt=prompt,
+                            name=name,
+                            pixel_art_32=pixel_art_32,
+                            flat_black_bg=flat_black_bg,
+                        )
+                    except Exception as exc:
+                        self.controller.status_message = f"Image generation failed: {exc}"
+                        raise
+                    self.controller.status_message = f"Generated {filename} and added to library"
+                    state = self.controller.get_state()
+                    state["generator_model"] = self.generator.model
+                    state["generated"] = {"filename": filename}
+                    return self._json_response("200 OK", state)
 
                 if path == "/api/upload":
                     filename = Path(data.get("filename", "custom.png")).stem + ".png"

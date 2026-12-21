@@ -1,10 +1,19 @@
 """Initialize the predefined picture library with Google Cloud, Google G, Antigravity, Red Heart, and Thumbs Up on a black background."""
 
+import json
 import math
 from pathlib import Path
 from PIL import Image, ImageDraw
 
 LIBRARY_DIR = Path(__file__).parent / "library"
+DELETED_DEFAULTS_FILE = ".deleted_defaults.json"
+DEFAULT_FILENAMES = frozenset({
+    "google-cloud.png",
+    "google-g.png",
+    "antigravity.png",
+    "red-heart.png",
+    "thumbs-up.png",
+})
 
 
 def create_google_cloud_logo(output_path: Path, size: int = 512) -> None:
@@ -179,9 +188,33 @@ def create_thumbs_up_logo(output_path: Path, size: int = 512) -> None:
     final_vec.save(output_path, "PNG")
 
 
+def _load_deleted_defaults() -> set[str]:
+    marker = LIBRARY_DIR / DELETED_DEFAULTS_FILE
+    if not marker.exists():
+        return set()
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {str(name) for name in data}
+    except Exception:
+        pass
+    return set()
+
+
+def mark_default_deleted(filename: str) -> None:
+    """Remember that a built-in logo was removed so ensure_library() does not recreate it."""
+    if filename not in DEFAULT_FILENAMES:
+        return
+    deleted = _load_deleted_defaults()
+    deleted.add(filename)
+    marker = LIBRARY_DIR / DELETED_DEFAULTS_FILE
+    marker.write_text(json.dumps(sorted(deleted), indent=2) + "\n", encoding="utf-8")
+
+
 def ensure_library() -> list[dict[str, str]]:
     """Ensure the library folder and default logos exist, returning metadata for all available images."""
     LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    deleted_defaults = _load_deleted_defaults()
 
     defaults = [
         ("google-cloud.png", "Google Cloud", create_google_cloud_logo),
@@ -193,7 +226,7 @@ def ensure_library() -> list[dict[str, str]]:
 
     for filename, _, builder in defaults:
         target = LIBRARY_DIR / filename
-        if not target.exists():
+        if not target.exists() and filename not in deleted_defaults:
             builder(target)
 
     items = []
