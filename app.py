@@ -1088,7 +1088,7 @@ INDEX_HTML = """<!DOCTYPE html>
     </header>
 
     <section class="card">
-      <h2>Picture Library (Black Screen)</h2>
+      <h2>Picture Library</h2>
       <p class="sub">
         Click <strong>Show on Display</strong> for a single picture, or check multiple pictures below to cycle through them automatically.
       </p>
@@ -1143,7 +1143,7 @@ INDEX_HTML = """<!DOCTYPE html>
             </label>
             <label class="inline-field" for="genFlatBlackBg" style="cursor:pointer;">
               <input type="checkbox" id="genFlatBlackBg" checked style="accent-color:var(--accent);" />
-              Flat icon &amp; black background
+              Flat icon
             </label>
           </div>
           <span id="genStatus" class="generate-status"></span>
@@ -1162,7 +1162,7 @@ INDEX_HTML = """<!DOCTYPE html>
     <section class="card">
       <h2>LED Pixel Countdown Timer</h2>
       <p class="sub">
-        Lights up all pixels in DIY mode and turns them black one by one over the total time without showing any upload/link icon.
+        Lights up all pixels in DIY mode and turns them off one by one over the total time without showing any upload/link icon.
       </p>
       <div class="preset-row">
         <button onclick="setPreset(1, 0)">1 min</button>
